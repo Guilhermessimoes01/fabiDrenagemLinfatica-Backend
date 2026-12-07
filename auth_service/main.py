@@ -1,9 +1,8 @@
-
+import base64
 import hashlib
 import hmac
 import os
 import time
-import base64
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -106,7 +105,12 @@ def login(credentials: LoginRequest):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
                 "username_match": valid_user,
-                "password_match": valid_password
+                "password_match": valid_password,
+                "configured_username": repr(ADMIN_USERNAME),
+                "hash_fingerprint": hashlib.sha256(
+                    ADMIN_PASSWORD_HASH.encode()
+                ).hexdigest()[:12],
+                "hash_length": len(ADMIN_PASSWORD_HASH)
             }
         )
 
