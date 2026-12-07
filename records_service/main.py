@@ -1,6 +1,6 @@
-
 import hashlib
 import json
+import logging
 import os
 import secrets
 from contextlib import contextmanager
@@ -17,6 +17,9 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict
 
 load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("records_service")
 
 JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "")
 ENCRYPTION_KEY = os.getenv("RECORDS_ENCRYPTION_KEY", "")
@@ -58,6 +61,7 @@ class RecordSubmission(BaseModel):
 @contextmanager
 def connection():
     if not DATABASE_URL:
+        logger.error("DATABASE_URL não está configurada.")
         raise HTTPException(
             status_code=503,
             detail="Banco de dados não configurado.",
@@ -71,6 +75,19 @@ def connection():
             sslmode="require",
         )
     except psycopg.Error as exc:
+        error_message = str(exc).replace(
+            DATABASE_URL,
+            "[DATABASE_URL REDACTED]",
+        )
+
+        logger.error(
+            "Falha ao conectar ao PostgreSQL. "
+            "Tipo: %s | SQLSTATE: %s | Erro: %s",
+            type(exc).__name__,
+            getattr(exc, "sqlstate", None),
+            error_message,
+        )
+
         raise HTTPException(
             status_code=503,
             detail="Não foi possível conectar ao banco de dados.",
@@ -88,7 +105,6 @@ def connection():
                 )
                 """
             )
-
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_records_created_at
@@ -281,7 +297,6 @@ def list_records(_: str = Depends(require_admin)):
 
     for row in rows:
         data = decrypt_data(row["encrypted_data"])
-
         records.append({
             "id": row["id"],
             "created_at": row["created_at"],
