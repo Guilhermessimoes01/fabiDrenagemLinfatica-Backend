@@ -1,0 +1,167 @@
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import jwt
+from cryptography.fernet import Fernet, InvalidToken
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict
+
+load_dotenv()
+
+JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "")
+ENCRYPTION_KEY = os.getenv("RECORDS_ENCRYPTION_KEY", "")
+DATABASE_PATH = os.getenv("RECORDS_DATABASE_PATH", "./records.db")
+try:
+    cipher = Fernet(ENCRYPTION_KEY.encode())
+except (ValueError, TypeError):
+    cipher = None
+
+app = FastAPI(title="Fabi Records Service", docs_url=None, redoc_url=None)
+origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+class RecordSubmission(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+@contextmanager
+def connection():
+    path = Path(DATABASE_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS records (
+                id TEXT PRIMARY KEY,
+                access_hash TEXT NOT NULL UNIQUE,
+                encrypted_data BLOB NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.commit()
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def require_admin(authorization: str | None = Header(default=None)) -> str:
+    if not JWT_SECRET or len(JWT_SECRET) < 32:
+        raise HTTPException(status_code=503, detail="Serviço de autenticação não configurado.")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Autenticação administrativa necessária.")
+    try:
+        claims = jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"])
+        if claims.get("role") != "admin" or not claims.get("sub"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acesso administrativo necessário.")
+        return claims["sub"]
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sessão inválida ou expirada.") from exc
+
+
+def encrypt_data(data: dict[str, Any]) -> bytes:
+    if cipher is None:
+        raise HTTPException(status_code=503, detail="Criptografia do serviço de fichas não configurada.")
+    return cipher.encrypt(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def decrypt_data(encrypted: bytes) -> dict[str, Any]:
+    if cipher is None:
+        raise HTTPException(status_code=503, detail="Criptografia do serviço de fichas não configurada.")
+    try:
+        return json.loads(cipher.decrypt(encrypted).decode("utf-8"))
+    except (InvalidToken, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail="Não foi possível ler a ficha armazenada.") from exc
+
+
+def record_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {"id": row["id"], "created_at": row["created_at"], "data": decrypt_data(row["encrypted_data"])}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "records"}
+
+
+@app.post("/records", status_code=201)
+def create_record(submission: RecordSubmission):
+    data = submission.model_dump()
+    if not data.get("full_name") or not data.get("phone") or not data.get("consent"):
+        raise HTTPException(status_code=422, detail="Informe nome, telefone e aceite a declaração para enviar a ficha.")
+    if data.get("image_consent") not in ("", "Autorizo", "Não autorizo", None):
+        raise HTTPException(status_code=422, detail="A opção de autorização de imagem é inválida.")
+    access_code = secrets.token_urlsafe(32)
+    record_id = secrets.token_urlsafe(12)
+    created_at = datetime.now(timezone.utc).isoformat()
+    with connection() as conn:
+        conn.execute(
+            "INSERT INTO records (id, access_hash, encrypted_data, created_at) VALUES (?, ?, ?, ?)",
+            (record_id, hashlib.sha256(access_code.encode()).hexdigest(), encrypt_data(data), created_at),
+        )
+    return {"id": record_id, "access_code": access_code, "created_at": created_at}
+
+
+@app.get("/records/access/{access_code}")
+def get_client_record(access_code: str):
+    if not 30 <= len(access_code) <= 100:
+        raise HTTPException(status_code=404, detail="Ficha não encontrada. Confira o código de acesso.")
+    code_hash = hashlib.sha256(access_code.encode()).hexdigest()
+    with connection() as conn:
+        row = conn.execute("SELECT id, encrypted_data, created_at FROM records WHERE access_hash = ?", (code_hash,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Ficha não encontrada. Confira o código de acesso.")
+    record = record_from_row(row)
+    record["data"].pop("admin_notes", None)
+    return record
+
+
+@app.get("/admin/records")
+def list_records(_: str = Depends(require_admin)):
+    with connection() as conn:
+        rows = conn.execute("SELECT id, encrypted_data, created_at FROM records ORDER BY created_at DESC").fetchall()
+    records = []
+    for row in rows:
+        data = decrypt_data(row["encrypted_data"])
+        records.append({"id": row["id"], "created_at": row["created_at"], "full_name": data.get("full_name", ""), "phone": data.get("phone", "")})
+    return {"records": records}
+
+
+@app.get("/admin/records/{record_id}")
+def get_admin_record(record_id: str, _: str = Depends(require_admin)):
+    with connection() as conn:
+        row = conn.execute("SELECT id, encrypted_data, created_at FROM records WHERE id = ?", (record_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Ficha não encontrada.")
+    return record_from_row(row)
+
+
+@app.put("/admin/records/{record_id}")
+def update_admin_record(record_id: str, submission: RecordSubmission, _: str = Depends(require_admin)):
+    data = submission.model_dump()
+    if not data.get("full_name"):
+        raise HTTPException(status_code=422, detail="A ficha precisa manter o nome da cliente.")
+    with connection() as conn:
+        result = conn.execute(
+            "UPDATE records SET encrypted_data = ? WHERE id = ?",
+            (encrypt_data(data), record_id),
+        )
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Ficha não encontrada.")
+    return {"status": "updated"}
