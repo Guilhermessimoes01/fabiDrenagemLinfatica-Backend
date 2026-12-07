@@ -1,7 +1,9 @@
+
 import hashlib
 import hmac
 import os
 import time
+import base64
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -17,11 +19,17 @@ ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "")
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
 TOKEN_MINUTES = int(os.getenv("AUTH_TOKEN_MINUTES", "30"))
 
-app = FastAPI(title="Fabi Identity Service", docs_url=None, redoc_url=None)
+app = FastAPI(
+    title="Fabi Identity Service",
+    docs_url=None,
+    redoc_url=None
+)
+
 origins = [
     "http://localhost:5173",
     "https://fabi-drenagem-linfatica-333p-two.vercel.app",
 ]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -39,37 +47,84 @@ class LoginRequest(BaseModel):
 def verify_password(password: str, encoded_hash: str) -> bool:
     try:
         algorithm, rounds, salt_text, expected_text = encoded_hash.split("$", 3)
+
         if algorithm != "pbkdf2_sha256":
             return False
-        import base64
 
         salt = base64.urlsafe_b64decode(salt_text.encode())
         expected = base64.urlsafe_b64decode(expected_text.encode())
-        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, int(rounds))
+
+        actual = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode(),
+            salt,
+            int(rounds)
+        )
+
         return hmac.compare_digest(actual, expected)
+
     except (ValueError, TypeError):
         return False
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "identity"}
+    return {
+        "status": "ok",
+        "service": "identity"
+    }
 
 
 @app.post("/auth/login")
 def login(credentials: LoginRequest):
-    if len(JWT_SECRET) < 32 or not ADMIN_USERNAME or not ADMIN_PASSWORD_HASH:
-        raise HTTPException(status_code=503, detail="Serviço de autenticação não configurado.")
-    valid_user = hmac.compare_digest(credentials.username, ADMIN_USERNAME)
-    valid_password = verify_password(credentials.password, ADMIN_PASSWORD_HASH)
+
+    if (
+        len(JWT_SECRET) < 32
+        or not ADMIN_USERNAME
+        or not ADMIN_PASSWORD_HASH
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Serviço de autenticação não configurado."
+        )
+
+    valid_user = hmac.compare_digest(
+        credentials.username,
+        ADMIN_USERNAME
+    )
+
+    valid_password = verify_password(
+        credentials.password,
+        ADMIN_PASSWORD_HASH
+    )
+
+    # DIAGNÓSTICO TEMPORÁRIO
     if not (valid_user and valid_password):
         time.sleep(0.25)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuário ou senha inválidos.")
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "username_match": valid_user,
+                "password_match": valid_password
+            }
+        )
 
     now = datetime.now(timezone.utc)
+
     token = jwt.encode(
-        {"sub": ADMIN_USERNAME, "role": "admin", "iat": now, "exp": now + timedelta(minutes=TOKEN_MINUTES)},
+        {
+            "sub": ADMIN_USERNAME,
+            "role": "admin",
+            "iat": now,
+            "exp": now + timedelta(minutes=TOKEN_MINUTES)
+        },
         JWT_SECRET,
-        algorithm="HS256",
+        algorithm="HS256"
     )
-    return {"access_token": token, "token_type": "bearer", "expires_in": TOKEN_MINUTES * 60}
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": TOKEN_MINUTES * 60
+    }
