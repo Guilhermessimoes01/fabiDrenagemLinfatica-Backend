@@ -21,7 +21,8 @@ app = FastAPI(title="Fabi Identity Service", docs_url=None, redoc_url=None)
 origins = [
     "http://localhost:5173",
     "https://fabi-drenagem-linfatica-333p-two.vercel.app",
-]app.add_middleware(
+]
+app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
