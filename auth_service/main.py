@@ -18,8 +18,10 @@ ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
 TOKEN_MINUTES = int(os.getenv("AUTH_TOKEN_MINUTES", "30"))
 
 app = FastAPI(title="Fabi Identity Service", docs_url=None, redoc_url=None)
-origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
-app.add_middleware(
+origins = [
+    "http://localhost:5173",
+    "https://fabi-drenagem-linfatica-333p-two.vercel.app",
+]app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
