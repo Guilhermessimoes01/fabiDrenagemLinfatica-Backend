@@ -4,7 +4,7 @@ import logging
 import os
 import secrets
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
 
 import jwt
@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 load_dotenv()
 
@@ -56,6 +56,14 @@ app.add_middleware(
 
 class RecordSubmission(BaseModel):
     model_config = ConfigDict(extra="allow")
+
+
+class AppointmentSubmission(BaseModel):
+    client_name: str = Field(min_length=2, max_length=160)
+    phone: str = Field(min_length=8, max_length=30)
+    appointment_date: date
+    appointment_time: time
+    notes: str = Field(default="", max_length=1000)
 
 
 @contextmanager
@@ -109,6 +117,25 @@ def connection():
                 """
                 CREATE INDEX IF NOT EXISTS idx_records_created_at
                 ON records (created_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS appointments (
+                    id TEXT PRIMARY KEY,
+                    appointment_date TEXT NOT NULL,
+                    appointment_time TEXT NOT NULL,
+                    encrypted_data BYTEA NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending_confirmation',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_active_slot
+                ON appointments (appointment_date, appointment_time)
+                WHERE status <> 'cancelled'
                 """
             )
 
@@ -362,3 +389,91 @@ def update_admin_record(
         )
 
     return {"status": "updated"}
+
+
+@app.get("/admin/appointments")
+def list_appointments(
+    from_date: date,
+    to_date: date,
+    _: str = Depends(require_admin),
+):
+    if to_date < from_date or (to_date - from_date).days > 62:
+        raise HTTPException(
+            status_code=422,
+            detail="O intervalo do calendário deve ser válido e ter no máximo 63 dias.",
+        )
+
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, appointment_date, appointment_time, encrypted_data,
+                   status, created_at
+            FROM appointments
+            WHERE appointment_date >= %s AND appointment_date <= %s
+            ORDER BY appointment_date, appointment_time
+            """,
+            (from_date.isoformat(), to_date.isoformat()),
+        ).fetchall()
+
+    return {
+        "appointments": [
+            {
+                "id": row["id"],
+                "appointment_date": row["appointment_date"],
+                "appointment_time": row["appointment_time"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                **decrypt_data(row["encrypted_data"]),
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.post("/admin/appointments", status_code=201)
+def create_appointment(
+    submission: AppointmentSubmission,
+    _: str = Depends(require_admin),
+):
+    appointment_id = secrets.token_urlsafe(12)
+    created_at = datetime.now(timezone.utc).isoformat()
+    encrypted_data = encrypt_data({
+        "client_name": submission.client_name.strip(),
+        "phone": submission.phone.strip(),
+        "notes": submission.notes.strip(),
+    })
+
+    try:
+        with connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO appointments (
+                    id, appointment_date, appointment_time, encrypted_data,
+                    status, created_at
+                )
+                VALUES (%s, %s, %s, %s, 'pending_confirmation', %s)
+                """,
+                (
+                    appointment_id,
+                    submission.appointment_date.isoformat(),
+                    submission.appointment_time.strftime("%H:%M"),
+                    encrypted_data,
+                    created_at,
+                ),
+            )
+    except psycopg.errors.UniqueViolation as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Esse horário já está ocupado. Escolha outro horário.",
+        ) from exc
+
+    return {
+        "id": appointment_id,
+        "appointment_date": submission.appointment_date.isoformat(),
+        "appointment_time": submission.appointment_time.strftime("%H:%M"),
+        "status": "pending_confirmation",
+        "created_at": created_at,
+        "client_name": submission.client_name.strip(),
+        "phone": submission.phone.strip(),
+        "notes": submission.notes.strip(),
+    }
