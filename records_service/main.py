@@ -311,6 +311,15 @@ def create_record(submission: RecordSubmission):
             if answers.get(key) not in ("Sim", "Não")
         )
 
+    if data.get("previous_dlm") not in ("Sim", "Não"):
+        missing_fields.append("previous_dlm")
+
+    if missing_fields:
+        raise HTTPException(
+            status_code=422,
+            detail="Preencha todos os dados e responda às perguntas obrigatórias da ficha.",
+        )
+
     try:
         age = int(data.get("age"))
         date.fromisoformat(str(data.get("form_date")))
@@ -327,14 +336,14 @@ def create_record(submission: RecordSubmission):
             detail="A idade deve estar entre 1 e 120 anos.",
         )
 
-    if data.get("previous_dlm") not in ("Sim", "Não"):
-        missing_fields.append("previous_dlm")
-
-    if missing_fields:
-        raise HTTPException(
-            status_code=422,
-            detail="Preencha todos os dados e responda às perguntas obrigatórias da ficha.",
-        )
+    if age < 18:
+        if data.get("minor_medical_authorization") not in ("Sim", "Não"):
+            raise HTTPException(
+                status_code=422,
+                detail="Informe se a paciente menor de idade possui autorização médica.",
+            )
+    else:
+        data["minor_medical_authorization"] = ""
 
     if not data.get("consent"):
         raise HTTPException(
