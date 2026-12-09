@@ -5,7 +5,7 @@ import os
 import secrets
 from contextlib import contextmanager
 from datetime import date, datetime, time, timezone
-from typing import Any
+from typing import Any, Literal
 
 import jwt
 import psycopg
@@ -49,7 +49,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT"],
+    allow_methods=["GET", "POST", "PUT", "PATCH"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -64,6 +64,44 @@ class AppointmentSubmission(BaseModel):
     appointment_date: date
     appointment_time: time
     notes: str = Field(default="", max_length=1000)
+
+
+class AppointmentStatusUpdate(BaseModel):
+    status: Literal["pending_confirmation", "confirmed"]
+
+
+HEALTH_QUESTION_KEYS = (
+    "medical_followup",
+    "medications",
+    "chronic_condition",
+    "thrombosis",
+    "heart_condition",
+    "kidney_condition",
+    "circulatory_condition",
+    "cancer",
+    "acute_infection",
+    "recent_surgery",
+    "pregnancy",
+    "allergies",
+    "sudden_symptoms",
+)
+
+HABIT_QUESTION_KEYS = (
+    "regular_bowel",
+    "physical_activity",
+    "smoking",
+    "alcohol",
+    "regular_cycle",
+    "contraceptive",
+    "implants",
+)
+
+OBJECTIVE_CHOICES = (
+    "Inchaço",
+    "Bem-estar/relaxamento",
+    "Pós-operatório",
+    "Outro",
+)
 
 
 @contextmanager
@@ -235,10 +273,73 @@ def health():
 def create_record(submission: RecordSubmission):
     data = submission.model_dump()
 
-    if not data.get("full_name") or not data.get("phone") or not data.get("consent"):
+    required_fields = (
+        "full_name",
+        "form_date",
+        "birth_date",
+        "age",
+        "phone",
+        "profession",
+        "emergency_contact",
+        "concerns",
+        "water",
+        "previous_dlm",
+    )
+    missing_fields = [
+        field for field in required_fields
+        if not str(data.get(field, "")).strip()
+    ]
+    if not isinstance(data.get("objective"), list) or not data["objective"]:
+        missing_fields.append("objective")
+    elif any(choice not in OBJECTIVE_CHOICES for choice in data["objective"]):
+        missing_fields.append("objective")
+    if data.get("objective") and "Outro" in data["objective"] and not str(data.get("objective_details", "")).strip():
+        missing_fields.append("objective_details")
+    if data.get("previous_dlm") == "Sim" and not str(data.get("previous_sessions", "")).strip():
+        missing_fields.append("previous_sessions")
+
+    for section, keys in (
+        ("health", HEALTH_QUESTION_KEYS),
+        ("habits", HABIT_QUESTION_KEYS),
+    ):
+        answers = data.get(section)
+        if not isinstance(answers, dict):
+            missing_fields.extend(f"{section}.{key}" for key in keys)
+            continue
+        missing_fields.extend(
+            f"{section}.{key}" for key in keys
+            if answers.get(key) not in ("Sim", "Não")
+        )
+
+    try:
+        age = int(data.get("age"))
+        date.fromisoformat(str(data.get("form_date")))
+        date.fromisoformat(str(data.get("birth_date")))
+    except (TypeError, ValueError):
         raise HTTPException(
             status_code=422,
-            detail="Informe nome, telefone e aceite a declaração para enviar a ficha.",
+            detail="Informe uma idade válida e datas válidas de preenchimento e nascimento.",
+        )
+
+    if not 1 <= age <= 120:
+        raise HTTPException(
+            status_code=422,
+            detail="A idade deve estar entre 1 e 120 anos.",
+        )
+
+    if data.get("previous_dlm") not in ("Sim", "Não"):
+        missing_fields.append("previous_dlm")
+
+    if missing_fields:
+        raise HTTPException(
+            status_code=422,
+            detail="Preencha todos os dados e responda às perguntas obrigatórias da ficha.",
+        )
+
+    if not data.get("consent"):
+        raise HTTPException(
+            status_code=422,
+            detail="Leia e aceite a declaração para enviar a ficha.",
         )
 
     if data.get("image_consent") not in ("", "Autorizo", "Não autorizo", None):
@@ -246,6 +347,13 @@ def create_record(submission: RecordSubmission):
             status_code=422,
             detail="A opção de autorização de imagem é inválida.",
         )
+
+    data.update({
+        "reported_complaints": "",
+        "clinical_notes": "",
+        "admin_notes": "",
+        "sessions": [{"date": "", "notes": ""} for _ in range(10)],
+    })
 
     access_code = secrets.token_urlsafe(32)
     record_id = secrets.token_urlsafe(12)
@@ -477,3 +585,28 @@ def create_appointment(
         "phone": submission.phone.strip(),
         "notes": submission.notes.strip(),
     }
+
+
+@app.patch("/admin/appointments/{appointment_id}")
+def update_appointment_status(
+    appointment_id: str,
+    update: AppointmentStatusUpdate,
+    _: str = Depends(require_admin),
+):
+    with connection() as conn:
+        result = conn.execute(
+            """
+            UPDATE appointments
+            SET status = %s
+            WHERE id = %s
+            """,
+            (update.status, appointment_id),
+        )
+
+    if result.rowcount == 0:
+        raise HTTPException(
+            status_code=404,
+            detail="Agendamento não encontrado.",
+        )
+
+    return {"id": appointment_id, "status": update.status}

@@ -2,12 +2,15 @@
 
 O serviço `auth_service` emite tokens administrativos com validade limitada. O serviço `records_service` armazena as fichas criptografadas e valida os tokens antes de permitir acesso administrativo. Cada processo pode ser iniciado e implantado separadamente.
 
-A área administrativa também inclui um calendário de atendimentos. A API salva os agendamentos no PostgreSQL e criptografa nome, telefone e observações; a data e o horário ficam consultáveis para montar a agenda. Os horários são exclusivos, evitando dois agendamentos ativos no mesmo horário. Nesta etapa não há envio de mensagens nem integração com n8n: o status aparece como aguardando confirmação.
+A área administrativa também inclui um calendário de atendimentos. A API salva os agendamentos no PostgreSQL e criptografa nome, telefone e observações; a data e o horário ficam consultáveis para montar a agenda. Os horários são exclusivos, evitando dois agendamentos ativos no mesmo horário. O contato com a cliente e a confirmação são manuais: depois que a cliente confirmar, a Fabi marca o horário como confirmado na agenda. Não há integração ou envio automático por WhatsApp/n8n.
+
+No formulário, os dados de identificação, objetivo, água e as respostas de saúde e hábitos são obrigatórios. Detalhes/comentários, pressão arterial não aferida e autorização de imagem continuam opcionais. A assinatura não é digitada no site: a ficha impressa tem campos para assinatura e data presencial.
 
 Rotas administrativas do calendário (exigem token Bearer):
 
 - `GET /admin/appointments?from_date=AAAA-MM-DD&to_date=AAAA-MM-DD` lista agendamentos no intervalo.
 - `POST /admin/appointments` cria um agendamento com `client_name`, `phone`, `appointment_date`, `appointment_time` e `notes` opcional.
+- `PATCH /admin/appointments/{appointment_id}` atualiza manualmente o status para `confirmed` ou `pending_confirmation`.
 
 Depois de atualizar o código do serviço, reinicie `records_service` para carregar as novas rotas.
 
